@@ -142,6 +142,20 @@ curl -x https://user:pass@proxywi.example.com:8443 https://ifconfig.me/ip
 
 Run it 10 times in a loop, each call exits through a different agent, different IP.
 
+### 5. Fetch endpoint (no sockets needed)
+
+For runtimes that can't control their TLS fingerprint, such as Cloudflare Workers, the server can make the request itself. It dials through an agent and does the TLS handshake with a Chrome ClientHello (HTTP/2 when the site offers it):
+
+```bash
+curl -u user:pass "https://proxywi.example.com/fetch?url=https://www.last.fm/music/Ghost"
+```
+
+- Any method; the request body is forwarded.
+- Request headers are forwarded to the target, except `Authorization`, hop-by-hop headers, and `X-Forwarded-*` / `Cf-*` / `Forwarded` / `Via`. A Chrome `User-Agent` is set when none is sent.
+- Status, headers and body come back as-is (`Content-Encoding` included). Redirects are followed, up to 10.
+- The response adds `X-Proxywi-Final-Url` and `X-Proxywi-Agent`. Upstream failures return 502/504, and blocklisted hosts return 403.
+- Requests time out after 50 s.
+
 ---
 
 ## Configuration

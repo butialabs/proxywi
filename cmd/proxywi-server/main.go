@@ -133,6 +133,10 @@ func run(ctx context.Context) error {
 		MaxConns: cfg.SOCKSMaxConns,
 	}
 
+	fetchHandler := &server.FetchHandler{
+		Registry: reg, Gate: gate, Store: store, Log: log, Hub: hub, Blocklist: bl,
+	}
+
 	guiApp, err := gui.New(ctx, store, reg, hub, cfg, log)
 	if err != nil {
 		return err
@@ -165,6 +169,10 @@ func run(ctx context.Context) error {
 	guiHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/ws/control" {
 			controlHandler.ServeHTTP(w, r)
+			return
+		}
+		if r.URL.Path == "/fetch" {
+			fetchHandler.ServeHTTP(w, r)
 			return
 		}
 		guiRouter.ServeHTTP(w, r)
