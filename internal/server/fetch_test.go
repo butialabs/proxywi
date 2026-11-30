@@ -190,9 +190,7 @@ func TestFetchLiveHTTP2(t *testing.T) {
 	}
 	h := newFetchTestHandler(t)
 	agent, _ := h.Registry.Get(1)
-	tr := newAgentTransport(&agentDialer{agent: agent})
-	defer tr.CloseIdleConnections()
-	resp, err := (&http.Client{Transport: tr}).Get("https://www.cloudflare.com/cdn-cgi/trace")
+	resp, err := (&http.Client{Transport: newAgentTransport(&agentDialer{agent: agent})}).Get("https://www.cloudflare.com/cdn-cgi/trace")
 	if err != nil {
 		t.Fatal(err)
 	}
