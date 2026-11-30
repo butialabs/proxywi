@@ -168,3 +168,38 @@ func TestFetchLive(t *testing.T) {
 		}
 	}
 }
+
+func TestFetchBlocklist(t *testing.T) {
+	h := newFetchTestHandler(t)
+	h.Blocklist = NewBlocklist()
+	h.Blocklist.Replace(map[string]bool{"blocked.example": true})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/fetch?url=https://blocked.example/", nil)
+	req.SetBasicAuth("u", "pw")
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("blocked host: got %d %q", rec.Code, rec.Body.String())
+	}
+}
+
+// Live check that uTLS + net/http negotiates HTTP/2 over the agent stream.
+func TestFetchLiveHTTP2(t *testing.T) {
+	if os.Getenv("PROXYWI_FETCH_LIVE") == "" {
+		t.Skip("set PROXYWI_FETCH_LIVE=1 to hit real sites")
+	}
+	h := newFetchTestHandler(t)
+	agent, _ := h.Registry.Get(1)
+	tr := newAgentTransport(&agentDialer{agent: agent})
+	defer tr.CloseIdleConnections()
+	resp, err := (&http.Client{Transport: tr}).Get("https://www.cloudflare.com/cdn-cgi/trace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, _ := io.ReadAll(resp.Body)
+	t.Logf("proto=%s status=%d\n%s", resp.Proto, resp.StatusCode, b)
+	if resp.ProtoMajor != 2 {
+		t.Errorf("expected HTTP/2, got %s", resp.Proto)
+	}
+}

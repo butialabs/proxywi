@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -11,12 +12,12 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/butialabs/proxywi/internal/storage"
 	"github.com/butialabs/proxywi/internal/tunnel"
 	utls "github.com/refraction-networking/utls"
-	"golang.org/x/net/http2"
 )
 
 const (
@@ -95,9 +96,11 @@ func (f *FetchHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	out.ContentLength = r.ContentLength
 	out.Header = fetchRequestHeaders(r.Header)
 
-	rt := &agentRoundTripper{agent: agent, blocklist: f.Blocklist}
+	dialer := &agentDialer{agent: agent, blocklist: f.Blocklist}
+	tr := newAgentTransport(dialer)
+	defer tr.CloseIdleConnections()
 	client := &http.Client{
-		Transport: rt,
+		Transport: tr,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= fetchMaxRedirects {
 				return fmt.Errorf("stopped after %d redirects", fetchMaxRedirects)
@@ -120,7 +123,7 @@ func (f *FetchHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.Log.Debug("fetch failed", "target", target.Host, "err", err)
 		http.Error(w, "Upstream fetch failed: "+err.Error(), status)
 		ev.Outcome, ev.OutcomeReason = "failed", reason
-		ev.ConnectMS = rt.connectMS
+		ev.ConnectMS = dialer.connectMS.Load()
 		ev.DurationMS = time.Since(start).Milliseconds()
 		f.logEvent(ctx, ev)
 		return
@@ -148,7 +151,7 @@ func (f *FetchHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ev.BytesIn = n
 	ev.BytesOut = max(r.ContentLength, 0)
-	ev.ConnectMS = rt.connectMS
+	ev.ConnectMS = dialer.connectMS.Load()
 	ev.DurationMS = time.Since(start).Milliseconds()
 	f.logEvent(ctx, ev)
 }
@@ -198,48 +201,64 @@ type blockedError struct{ host string }
 
 func (e *blockedError) Error() string { return "blocked by content policy: " + e.host }
 
-type agentRoundTripper struct {
+// agentDialer opens connections through one agent. HTTPS connections use a
+// Chrome ClientHello (uTLS); net/http then picks HTTP/2 or HTTP/1.1 from ALPN.
+type agentDialer struct {
 	agent     *Agent
 	blocklist *Blocklist
-	connectMS int64
+	connectMS atomic.Int64
 }
 
-func (t *agentRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	ctx := req.Context()
-	host := req.URL.Hostname()
-	if t.blocklist != nil && t.blocklist.IsBlocked(host) {
-		return nil, &blockedError{host: host}
+func newAgentTransport(d *agentDialer) *http.Transport {
+	tr := &http.Transport{
+		DialContext:        d.dialPlain,
+		DialTLSContext:     d.dialTLS,
+		DisableCompression: true,
 	}
+	tr.Protocols = new(http.Protocols)
+	tr.Protocols.SetHTTP1(true)
+	tr.Protocols.SetHTTP2(true)
+	return tr
+}
 
-	dialStart := time.Now()
-	conn, err := t.dial(ctx, hostPort(req.URL))
+func (d *agentDialer) dialPlain(ctx context.Context, _, addr string) (net.Conn, error) {
+	start := time.Now()
+	conn, err := d.dial(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
-
-	if req.URL.Scheme == "https" {
-		uconn := utls.UClient(conn, &utls.Config{ServerName: host}, utls.HelloChrome_Auto)
-		if err := uconn.HandshakeContext(ctx); err != nil {
-			_ = conn.Close()
-			return nil, fmt.Errorf("tls handshake: %w", err)
-		}
-		conn = uconn
-		if t.connectMS == 0 {
-			t.connectMS = time.Since(dialStart).Milliseconds()
-		}
-		if uconn.ConnectionState().NegotiatedProtocol == "h2" {
-			return roundTripH2(conn, req)
-		}
-	} else if t.connectMS == 0 {
-		t.connectMS = time.Since(dialStart).Milliseconds()
-	}
-	return roundTripH1(conn, req)
+	d.connectMS.CompareAndSwap(0, time.Since(start).Milliseconds())
+	return conn, nil
 }
 
-func (t *agentRoundTripper) dial(ctx context.Context, target string) (net.Conn, error) {
+func (d *agentDialer) dialTLS(ctx context.Context, _, addr string) (net.Conn, error) {
+	start := time.Now()
+	conn, err := d.dial(ctx, addr)
+	if err != nil {
+		return nil, err
+	}
+	host, _, _ := net.SplitHostPort(addr)
+	uconn := utls.UClient(conn, &utls.Config{ServerName: host}, utls.HelloChrome_Auto)
+	if err := uconn.HandshakeContext(ctx); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("tls handshake: %w", err)
+	}
+	d.connectMS.CompareAndSwap(0, time.Since(start).Milliseconds())
+	return &utlsConn{UConn: uconn}, nil
+}
+
+func (d *agentDialer) dial(ctx context.Context, addr string) (net.Conn, error) {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	if d.blocklist != nil && d.blocklist.IsBlocked(host) {
+		return nil, &blockedError{host: host}
+	}
+
 	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	stream, err := t.agent.OpenProxyStream(dialCtx, target)
+	stream, err := d.agent.OpenProxyStream(dialCtx, addr)
 	if err != nil {
 		return nil, fmt.Errorf("dial via agent: %w", err)
 	}
@@ -260,50 +279,29 @@ func (t *agentRoundTripper) dial(ctx context.Context, target string) (net.Conn, 
 	return &bufferedConn{Conn: stream, r: br}, nil
 }
 
-func roundTripH1(conn net.Conn, req *http.Request) (*http.Response, error) {
-	req.Close = true
-	if err := req.Write(conn); err != nil {
-		_ = conn.Close()
-		return nil, fmt.Errorf("write request: %w", err)
-	}
-	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
-	if err != nil {
-		_ = conn.Close()
-		return nil, fmt.Errorf("read response: %w", err)
-	}
-	resp.Body = &closeWithBody{ReadCloser: resp.Body, closer: conn}
-	return resp, nil
+// utlsConn exposes the crypto/tls ConnectionState net/http reads to detect h2.
+type utlsConn struct {
+	*utls.UConn
 }
 
-func roundTripH2(conn net.Conn, req *http.Request) (*http.Response, error) {
-	cc, err := (&http2.Transport{}).NewClientConn(conn)
-	if err != nil {
-		_ = conn.Close()
-		return nil, fmt.Errorf("h2 setup: %w", err)
+func (c *utlsConn) ConnectionState() tls.ConnectionState {
+	s := c.UConn.ConnectionState()
+	return tls.ConnectionState{
+		Version:            s.Version,
+		HandshakeComplete:  s.HandshakeComplete,
+		DidResume:          s.DidResume,
+		CipherSuite:        s.CipherSuite,
+		NegotiatedProtocol: s.NegotiatedProtocol,
+		ServerName:         s.ServerName,
+		PeerCertificates:   s.PeerCertificates,
+		VerifiedChains:     s.VerifiedChains,
 	}
-	resp, err := cc.RoundTrip(req)
-	if err != nil {
-		_ = cc.Close()
-		return nil, err
-	}
-	resp.Body = &closeWithBody{ReadCloser: resp.Body, closer: cc}
-	return resp, nil
 }
 
+// bufferedConn keeps bytes the agent-reply reader already buffered.
 type bufferedConn struct {
 	net.Conn
 	r *bufio.Reader
 }
 
 func (c *bufferedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
-
-type closeWithBody struct {
-	io.ReadCloser
-	closer io.Closer
-}
-
-func (c *closeWithBody) Close() error {
-	err := c.ReadCloser.Close()
-	_ = c.closer.Close()
-	return err
-}
